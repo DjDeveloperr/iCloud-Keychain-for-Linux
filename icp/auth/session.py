@@ -87,7 +87,7 @@ def _key_from_file(*, create: bool) -> bytes:
 def _master_key(*, create: bool = True) -> bytes:
     if create:
         create = not any(f.exists() for f in (
-            paths.session_file(), paths.vault_file(), paths.aliases_file(),
+            paths.session_file(), paths.vault_file(), paths.passkeys_file(), paths.aliases_file(),
         ))
     key = _key_from_secret_service(create=create)
     return key if key is not None else _key_from_file(create=create)
