@@ -1,0 +1,17 @@
+[Unit]
+Description=iCloud Keychain Orion Unix Socket Daemon
+Documentation=https://github.com/DjDeveloperr/iCloud-Keychain-for-Linux
+After=graphical-session.target network-online.target
+
+[Service]
+Type=simple
+Environment=ICP_ANISETTE_URL=http://127.0.0.1:6970
+ExecStart=/usr/bin/env icp-orion-daemon
+Restart=on-failure
+RestartSec=5
+UMask=0077
+# Note: Do not set NoNewPrivileges=yes if using pkexec/polkit for require_auth.
+PrivateTmp=no
+
+[Install]
+WantedBy=default.target

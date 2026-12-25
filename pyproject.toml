@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 icp = "icp.cli.app:main"
+icp-orion-daemon = "icp.daemon:main"
 
 [tool.setuptools.packages.find]
 include = ["icp*"]
