@@ -828,6 +828,21 @@ def _ensure_web_session(s: dict, *, interactive: bool):
     return sess, account_data
 
 
+def cmd_daemon(args) -> int:
+    """Run the persistent Unix socket daemon for Orion."""
+    from ..daemon import run_daemon
+
+    if getattr(args, "verbose", False):
+        logging.getLogger("icp.daemon").setLevel(logging.INFO)
+    auto_sync = 0 if getattr(args, "no_auto_sync", False) else getattr(args, "auto_sync_minutes", None)
+    return run_daemon(
+        socket_path=getattr(args, "socket", None),
+        anisette_url=getattr(args, "anisette", None),
+        auto_sync_minutes=auto_sync,
+        idle_lock_minutes=getattr(args, "idle_lock_minutes", None),
+    )
+
+
 def cmd_logout(args) -> int:
     for cache in (paths.vault_file(), paths.aliases_file()):
         backup = cache.with_suffix(".old.enc")
@@ -902,6 +917,17 @@ def main(argv=None) -> int:
     op = sub.add_parser("logout", help="clear the stored session and archive encrypted caches")
     op.add_argument("--wipe-device", action="store_true", help="also remove the device identity")
     op.set_defaults(func=cmd_logout)
+
+    dmp = sub.add_parser("daemon", help="run the persistent Unix-socket daemon for Orion")
+    dmp.add_argument("--socket", help="Unix socket path (default: $XDG_RUNTIME_DIR/icp-orion.sock)")
+    dmp.add_argument("--auto-sync-minutes", type=int, default=None,
+                     help="override periodic auto-sync interval in minutes (0 disables)")
+    dmp.add_argument("--no-auto-sync", action="store_true",
+                     help="disable periodic background auto-sync")
+    dmp.add_argument("--idle-lock-minutes", type=int, default=None,
+                     help="override idle timeout before clearing decrypted vault from RAM")
+    dmp.add_argument("-v", "--verbose", action="store_true", help="enable info logging")
+    dmp.set_defaults(func=cmd_daemon)
 
     args = p.parse_args(argv)
     try:

@@ -29,8 +29,26 @@ def vault_file() -> Path:
     return config_dir() / "vault.enc"
 
 
+def passkeys_file() -> Path:
+    return config_dir() / "passkeys.enc"
+
+
 def aliases_file() -> Path:
     return config_dir() / "aliases.enc"
+
+
+def daemon_config_file() -> Path:
+    return config_dir() / "daemon.json"
+
+
+def daemon_socket_path() -> Path:
+    override = (os.environ.get("ICP_ORION_SOCKET") or "").strip()
+    if override:
+        return Path(override)
+    runtime_dir = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if runtime_dir and os.path.isdir(runtime_dir):
+        return Path(runtime_dir) / "icp-orion.sock"
+    return Path(f"/tmp/icp-orion-{os.getuid()}.sock")
 
 
 def sync_lock_file() -> Path:
