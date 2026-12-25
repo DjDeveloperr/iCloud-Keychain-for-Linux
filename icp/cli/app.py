@@ -829,7 +829,7 @@ def _ensure_web_session(s: dict, *, interactive: bool):
 
 
 def cmd_logout(args) -> int:
-    for cache in (paths.vault_file(), paths.aliases_file()):
+    for cache in (paths.vault_file(), paths.passkeys_file(), paths.aliases_file()):
         backup = cache.with_suffix(".old.enc")
         try:
             cache.replace(backup)

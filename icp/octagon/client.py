@@ -8,7 +8,7 @@ import logging
 import time
 
 from . import keys as ok
-from ..vault import store as vault
+from ..vault import passkeys as passkey_store, store as vault
 from ..escrow import bottle as escrow, srp as escrow_srp
 from ..transport import ckks, cloudkit
 from ..keychain import pipeline
@@ -17,6 +17,7 @@ from ..proto.codec import decode_fields, first, first_str
 from ..errors import AppleError
 from ..sharing import groups as sharing
 from ..vault.host import CredentialStore
+from ..vault.passkeys import PasskeyStore
 
 log = logging.getLogger(__name__)
 
@@ -125,11 +126,12 @@ def build_join_peer(oct_state: dict, keys: ok.PeerKeySet, voucher: cf.SignedBlob
 
 def decrypt_to_vault(records_by_type: dict, oct_state: dict, tlks: dict | None = None,
                      shared=None) -> int:
-    """Decrypt CKKS records and any best-effort shared groups into the vault."""
+    """Decrypt CKKS records and any best-effort shared groups into the vault and passkey store."""
     keys = load_peer_keys(oct_state)
     items = pipeline.decrypt_all(records_by_type, oct_state["peer_id"],
                                  keys.encryption.private_key, tlks)
     creds = CredentialStore.from_items(items).all()
+    pkeys = PasskeyStore.from_items(items).all()
     if shared is not None:
         try:
             groups = shared(items)
@@ -137,10 +139,13 @@ def decrypt_to_vault(records_by_type: dict, oct_state: dict, tlks: dict | None =
             log.warning("shared password groups skipped: %s", type(e).__name__)
             groups = []
         for g in groups:
-            creds += [dataclasses.replace(c, group=g["name"] or g["id"])
+            gname = g["name"] or g["id"]
+            creds += [dataclasses.replace(c, group=gname)
                       for c in CredentialStore.from_items(g["items"]).all()]
+            pkeys += PasskeyStore.from_items(g["items"], group=gname).all()
     store = CredentialStore(creds)
     vault.save_vault(store)
+    passkey_store.save_passkeys(PasskeyStore(pkeys))
     return len(store)
 
 

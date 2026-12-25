@@ -29,6 +29,10 @@ def vault_file() -> Path:
     return config_dir() / "vault.enc"
 
 
+def passkeys_file() -> Path:
+    return config_dir() / "passkeys.enc"
+
+
 def aliases_file() -> Path:
     return config_dir() / "aliases.enc"
 
