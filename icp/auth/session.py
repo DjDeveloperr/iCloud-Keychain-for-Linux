@@ -1,5 +1,6 @@
 """Encrypted session store: persistent auth artifacts encrypted with a libsodium secret box,
-the master key held in the GNOME login keyring (Secret Service), or a 0600 key file if absent."""
+the master key protected by hardware sealing (TPM 2.0 / Apple SEP) when available, falling back
+to the OS login keyring (Secret Service), Linux kernel keyring (keyctl), or a 0600 key file."""
 
 import base64
 import binascii
@@ -13,6 +14,7 @@ import nacl.utils
 
 from .. import paths
 from ..errors import AppleError
+from . import hw_security
 
 logger = logging.getLogger(__name__)
 
@@ -85,12 +87,25 @@ def _key_from_file(*, create: bool) -> bytes:
 
 
 def _master_key(*, create: bool = True) -> bytes:
-    if create:
-        create = not any(f.exists() for f in (
-            paths.session_file(), paths.vault_file(), paths.passkeys_file(), paths.aliases_file(),
-        ))
-    key = _key_from_secret_service(create=create)
-    return key if key is not None else _key_from_file(create=create)
+    try:
+        key, _backend = hw_security.resolve_master_key(
+            create=create,
+            secret_service_fn=_key_from_secret_service,
+        )
+        return key
+    except hw_security.HardwareSecurityError as e:
+        raise SessionError(str(e)) from e
+
+
+def get_security_info() -> hw_security.HardwareSecurityInfo:
+    return hw_security.get_security_info()
+
+
+def upgrade_to_hardware_key() -> tuple[bool, hw_security.HardwareSecurityInfo]:
+    try:
+        return hw_security.upgrade_to_hardware_key(secret_service_fn=_key_from_secret_service)
+    except hw_security.HardwareSecurityError as e:
+        raise SessionError(str(e)) from e
 
 
 def _write_private(f, data: bytes) -> None:

@@ -41,6 +41,7 @@ from .auth import grandslam as auth, icloud, session
 from .auth.anisette import Anisette, AnisetteError
 from .auth.device import Device
 from .auth.gsa import GSAClient, GSAError
+from .auth.hw_security import get_security_info
 from .auth.session import SessionError, _master_key
 from .octagon import client as octagon
 from .octagon.client import OctagonError
@@ -533,6 +534,7 @@ class KeychainDaemonState:
                     self._refresh_passkeys_locked(force=True)
             logged_in, account, joined = self._session_metadata()
             login_state = self._pending_login.state if self._pending_login else "idle"
+            sec = get_security_info()
             return {
                 "ok": True,
                 "logged_in": logged_in,
@@ -548,6 +550,11 @@ class KeychainDaemonState:
                 "auto_sync_minutes": self._config.auto_sync_minutes,
                 "idle_lock_minutes": self._config.idle_lock_minutes,
                 "login_state": login_state,
+                "security_backend": sec.backend,
+                "hardware_backed": sec.hardware_backed,
+                "tpm_available": sec.tpm_available,
+                "sep_available": sec.sep_available,
+                "security_detail": sec.detail,
             }
 
     def _ensure_authorized(self, reason: str) -> dict | None:

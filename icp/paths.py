@@ -13,6 +13,11 @@ def config_dir() -> Path:
     return d
 
 
+def data_dir() -> Path:
+    """Directory holding encrypted vault artifacts and sealed master-key blobs."""
+    return config_dir()
+
+
 def device_file() -> Path:
     return config_dir() / "device.json"
 
@@ -23,6 +28,14 @@ def session_file() -> Path:
 
 def fallback_key_file() -> Path:
     return config_dir() / "master.key"
+
+
+def tpm_key_file() -> Path:
+    return data_dir() / "master.key.tpm2"
+
+
+def sep_key_file() -> Path:
+    return data_dir() / "master.key.sep"
 
 
 def vault_file() -> Path:
