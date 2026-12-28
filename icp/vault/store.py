@@ -41,6 +41,8 @@ def load_vault(*, strict: bool = False) -> CredentialStore:
                         password=c.get("password", ""), title=c.get("title", ""),
                         mdat=c.get("mdat", 0.0),
                         notes=c.get("notes", ""), last_used=c.get("last_used", 0.0),
-                        totp=c.get("totp", ""), group=c.get("group", ""))
+                        totp=c.get("totp", ""), group=c.get("group", ""),
+                        record_uuid=c.get("record_uuid", ""),
+                        etag=c.get("etag", ""))
              for c in data.get("credentials", [])]
     return CredentialStore(creds)

@@ -25,10 +25,11 @@ import logging
 import os
 import struct
 import tempfile
+from datetime import datetime, timezone
 
 import nacl.exceptions
 import nacl.secret
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from .. import paths
@@ -40,6 +41,10 @@ AGRP_PASSKEY = "com.apple.webkit.webauthn"
 # WebAuthn authenticatorData flags for synced iCloud Passkeys:
 #   0x01 UP (User Present) | 0x04 UV (User Verified) | 0x08 BE (Backup Eligible) | 0x10 BS (Backup State)
 WEBAUTHN_FLAGS_SYNCED_PASSKEY = 0x1D
+# Same flags plus 0x40 AT (Attested Credential Data included) for registration (create).
+WEBAUTHN_FLAGS_SYNCED_ATTESTED = 0x5D
+
+_APPLE_EPOCH_DT = datetime(2001, 1, 1, 0, 0, 0)
 
 
 def b64url_encode(data: bytes) -> str:
@@ -71,6 +76,19 @@ def parse_x963_p256_private_key(raw: bytes) -> ec.EllipticCurvePrivateKey:
     if pub_nums.x != x or pub_nums.y != y:
         raise ValueError("X9.63 P-256 public point does not match private scalar")
     return priv
+
+
+def generate_x963_p256_private_key() -> bytes:
+    """Generate a fresh NIST P-256 private key in Apple X9.63 format (`0x04||X(32)||Y(32)||D(32)`)."""
+    priv = ec.generate_private_key(ec.SECP256R1())
+    priv_nums = priv.private_numbers()
+    pub_nums = priv_nums.public_numbers
+    return (
+        b"\x04"
+        + pub_nums.x.to_bytes(32, "big")
+        + pub_nums.y.to_bytes(32, "big")
+        + priv_nums.private_value.to_bytes(32, "big")
+    )
 
 
 def _cbor_read_uint(data: bytes, pos: int, ai: int) -> tuple[int, int]:
@@ -173,6 +191,115 @@ def decode_cbor(data: bytes) -> object:
     return val
 
 
+def _cbor_head(major: int, value: int) -> bytes:
+    prefix = major << 5
+    if value < 24:
+        return bytes([prefix | value])
+    if value < 0x100:
+        return bytes([prefix | 24, value])
+    if value < 0x10000:
+        return bytes([prefix | 25]) + struct.pack(">H", value)
+    if value < 0x100000000:
+        return bytes([prefix | 26]) + struct.pack(">I", value)
+    return bytes([prefix | 27]) + struct.pack(">Q", value)
+
+
+def encode_cbor(value: object) -> bytes:
+    """Encode a Python object into CTAP2 / RFC 8949 canonical deterministic CBOR."""
+    if value is None:
+        return b"\xf6"
+    if isinstance(value, bool):
+        return b"\xf5" if value else b"\xf4"
+    if isinstance(value, int):
+        if value >= 0:
+            return _cbor_head(0, value)
+        return _cbor_head(1, -1 - value)
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        return _cbor_head(2, len(raw)) + raw
+    if isinstance(value, str):
+        raw = value.encode("utf-8")
+        return _cbor_head(3, len(raw)) + raw
+    if isinstance(value, (list, tuple)):
+        return _cbor_head(4, len(value)) + b"".join(encode_cbor(x) for x in value)
+    if isinstance(value, dict):
+        encoded_items = [(encode_cbor(k), encode_cbor(v)) for k, v in value.items()]
+        # CTAP2 canonical map ordering: shorter encoded key first, then bytewise lexicographical.
+        encoded_items.sort(key=lambda kv: (len(kv[0]), kv[0]))
+        return _cbor_head(5, len(encoded_items)) + b"".join(k + v for k, v in encoded_items)
+    raise TypeError(f"unsupported CBOR type: {type(value).__name__}")
+
+
+def build_webauthn_passkey_plist(*, rp_id: str, user_handle: bytes, user_name: str,
+                                 display_name: str | None = None,
+                                 private_key_x963: bytes | None = None,
+                                 prf_secret: bytes | None = None,
+                                 now: datetime | None = None) -> tuple[dict, "Passkey"]:
+    """Build an iCloud Keychain `com.apple.webkit.webauthn` (`class='keys'`) plist matching
+    Apple's synced passkeys in the `Passwords` CKKS zone. Returns `(plist_dict, Passkey)`."""
+    rp = normalize_rp_id(rp_id)
+    if not rp:
+        raise ValueError("rp_id cannot be empty")
+    if not isinstance(user_handle, (bytes, bytearray)) or not (1 <= len(user_handle) <= 64):
+        raise ValueError("user_handle must be 1..64 bytes")
+
+    raw_key = generate_x963_p256_private_key() if private_key_x963 is None else bytes(private_key_x963)
+    parse_x963_p256_private_key(raw_key)
+    cred_id = hashlib.sha1(raw_key[:65]).digest()
+
+    disp = display_name if display_name is not None else user_name
+    atag_map: dict[str, object] = {
+        "id": bytes(user_handle),
+        "name": str(user_name),
+        "displayName": str(disp),
+    }
+    if prf_secret is not None:
+        atag_map["prfCredRandomWithUV"] = bytes(prf_secret)
+    atag = encode_cbor(atag_map)
+
+    ts = (now or datetime.now(timezone.utc)).replace(tzinfo=None, microsecond=0)
+    plist_dict = {
+        "agrp": AGRP_PASSKEY,
+        "alis": cred_id,
+        "asen": 0,
+        "atag": atag,
+        "bsiz": 256,
+        "cdat": ts,
+        "class": "keys",
+        "crtr": 0,
+        "decr": 1,
+        "drve": 1,
+        "edat": _APPLE_EPOCH_DT,
+        "encr": 0,
+        "esiz": 256,
+        "extr": 1,
+        "kcls": 1,
+        "klbl": cred_id,
+        "labl": rp,
+        "mdat": ts,
+        "modi": 1,
+        "musr": b"",
+        "next": 0,
+        "pdmn": "ak",
+        "perm": 1,
+        "priv": 1,
+        "sdat": _APPLE_EPOCH_DT,
+        "sens": 0,
+        "sign": 1,
+        "snrc": 0,
+        "tomb": 0,
+        "type": 73,
+        "unwp": 1,
+        "v_Data": raw_key,
+        "vrfy": 0,
+        "vyrc": 0,
+        "wrap": 0,
+    }
+    pk = Passkey.from_item(plist_dict)
+    assert pk is not None, "generated passkey failed Passkey.from_item validation"
+    return plist_dict, pk
+
+
 @dataclasses.dataclass(frozen=True)
 class Passkey:
     credential_id: bytes
@@ -183,6 +310,8 @@ class Passkey:
     private_key_x963: bytes
     mdat: float = 0.0
     group: str = ""
+    record_uuid: str = ""
+    etag: str = ""
 
     def public_dict(self) -> dict:
         """Metadata-only view suitable for listing/UI; never includes private key material."""
@@ -205,6 +334,8 @@ class Passkey:
             "privateKeyX963": base64.b64encode(self.private_key_x963).decode("ascii"),
             "mdat": self.mdat,
             "group": self.group,
+            "recordUuid": self.record_uuid,
+            "etag": self.etag,
         }
 
     @classmethod
@@ -220,6 +351,8 @@ class Passkey:
             private_key_x963=raw_key,
             mdat=float(data.get("mdat") or 0.0),
             group=str(data.get("group") or ""),
+            record_uuid=str(data.get("recordUuid") or ""),
+            etag=str(data.get("etag") or ""),
         )
 
     @classmethod
@@ -279,15 +412,73 @@ class Passkey:
             private_key_x963=raw_key,
             mdat=_to_unix(item.get("mdat") or item.get("cdat")),
             group=group,
+            record_uuid=str(item.get("_ck_uuid") or ""),
+            etag=str(item.get("_ck_etag") or ""),
         )
 
     def public_key(self) -> ec.EllipticCurvePublicKey:
         return parse_x963_p256_private_key(self.private_key_x963).public_key()
 
+    def cose_public_key(self) -> bytes:
+        """Encode the P-256 public key as a COSE_Key CBOR map (ES256 / alg -7, crv P-256)."""
+        pub_nums = self.public_key().public_numbers()
+        return encode_cbor({
+            1: 2,                                   # kty: EC2
+            3: -7,                                  # alg: ES256
+            -1: 1,                                  # crv: P-256
+            -2: pub_nums.x.to_bytes(32, "big"),     # x
+            -3: pub_nums.y.to_bytes(32, "big"),     # y
+        })
+
+    def public_key_spki_der(self) -> bytes:
+        """SubjectPublicKeyInfo DER bytes (for WebAuthn AuthenticatorAttestationResponse.getPublicKey())."""
+        return self.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+
     def build_authenticator_data(self, *, flags: int = WEBAUTHN_FLAGS_SYNCED_PASSKEY,
                                  sign_count: int = 0) -> bytes:
         rp_id_hash = hashlib.sha256(self.rp_id.encode("utf-8")).digest()
         return rp_id_hash + bytes([flags & 0xFF]) + struct.pack(">I", sign_count)
+
+    def build_attestation_object(self, *, aaguid: bytes = b"\x00" * 16,
+                                 flags: int = WEBAUTHN_FLAGS_SYNCED_ATTESTED,
+                                 sign_count: int = 0) -> tuple[bytes, bytes]:
+        """Build WebAuthn registration `(attestationObject, authenticatorData)` with `fmt='none'`."""
+        if len(aaguid) != 16:
+            raise ValueError("aaguid must be 16 bytes")
+        rp_id_hash = hashlib.sha256(self.rp_id.encode("utf-8")).digest()
+        attested_cred_data = (
+            aaguid
+            + struct.pack(">H", len(self.credential_id))
+            + self.credential_id
+            + self.cose_public_key()
+        )
+        auth_data = (
+            rp_id_hash
+            + bytes([flags & 0xFF])
+            + struct.pack(">I", sign_count)
+            + attested_cred_data
+        )
+        att_obj = encode_cbor({
+            "fmt": "none",
+            "attStmt": {},
+            "authData": auth_data,
+        })
+        return att_obj, auth_data
+
+    def registration_response(self, *, aaguid: bytes = b"\x00" * 16) -> dict:
+        """WebAuthn `navigator.credentials.create()` response payload (base64url-encoded)."""
+        att_obj, auth_data = self.build_attestation_object(aaguid=aaguid)
+        return {
+            "credentialId": b64url_encode(self.credential_id),
+            "attestationObject": b64url_encode(att_obj),
+            "authenticatorData": b64url_encode(auth_data),
+            "publicKey": b64url_encode(self.public_key_spki_der()),
+            "publicKeyAlgorithm": -7,
+            "transports": ["internal", "hybrid"],
+        }
 
     def sign_assertion(self, client_data_json: bytes) -> dict:
         """Produce a WebAuthn assertion payload (all binary fields base64url-encoded)."""

@@ -25,6 +25,8 @@ VERIFY_TLS = True
 
 CKCODE_INVOKE_URL = "https://gateway.icloud.com/ckcoderouter/api/client/code/invoke"
 CKDATABASE_SYNC_URL = "https://gateway.icloud.com/ckdatabase/api/client/record/sync"
+CKDATABASE_SAVE_URL = "https://gateway.icloud.com/ckdatabase/api/client/record/save"
+CKDATABASE_DELETE_URL = "https://gateway.icloud.com/ckdatabase/api/client/record/delete"
 CKDATABASE_ZONE_SYNC_URL = "https://gateway.icloud.com/ckdatabase/api/client/zone/sync"
 CK_APP_INIT_URL = "https://gateway.icloud.com/setup/setup/ck/v1/ckAppInit"
 CK_SERVICE_IDENTITY = "com.apple.cloudkit.CloudKitDaemon/1970 (com.apple.cloudd/1970)"
@@ -314,3 +316,20 @@ class CloudKitTransport:
             FIELD_ZONE_RETRIEVE_CHANGES, req, bundle=bundle,
             database_scope=database_scope, database=database)
         return result.field(FIELD_ZONE_RETRIEVE_CHANGES) or b""
+
+    def save_record(self, save_request_bytes: bytes, *, bundle: str = SECURITYD_BUNDLE,
+                    database_scope: str = "Private", database: int = DB_PRIVATE) -> bytes:
+        """LIVE. Save (create or update) a single record via CloudKit record/save (op 210)."""
+        result = self._perform(
+            CKDATABASE_SAVE_URL, ckks.OP_TYPE_RECORD_SAVE,
+            ckks.FIELD_RECORD_SAVE, save_request_bytes, bundle=bundle,
+            database_scope=database_scope, database=database)
+        return result.field(ckks.FIELD_RECORD_SAVE) or b""
+
+    def delete_record(self, delete_request_bytes: bytes, *, bundle: str = SECURITYD_BUNDLE,
+                      database_scope: str = "Private", database: int = DB_PRIVATE) -> CloudKitResult:
+        """LIVE. Delete a single record via CloudKit record/delete (op 214)."""
+        return self._perform(
+            CKDATABASE_DELETE_URL, ckks.OP_TYPE_RECORD_DELETE,
+            ckks.FIELD_RECORD_DELETE, delete_request_bytes, bundle=bundle,
+            database_scope=database_scope, database=database)

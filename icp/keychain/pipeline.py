@@ -4,6 +4,7 @@ tlkshare -> TLK -> class key -> item key -> item plist -> credential. See RESEAR
 from __future__ import annotations
 
 import base64
+import os
 import plistlib
 from datetime import datetime, timezone
 
@@ -121,7 +122,11 @@ def decrypt_items(items, class_keys: dict) -> list[dict]:
                                     parent_key_id=parent)
         try:
             plaintext = kc.decrypt_item(item_key, data, aad)
-            out.append(plistlib.loads(plaintext))
+            parsed = plistlib.loads(plaintext)
+            if isinstance(parsed, dict):
+                parsed["_ck_uuid"] = it.record_name
+                parsed["_ck_etag"] = it.etag or ""
+            out.append(parsed)
         except Exception:
             continue  # skip an item we can't decrypt, keep the rest
     return out
@@ -147,3 +152,93 @@ def decrypt_all(records_by_type: dict, our_peer_id: str,
     merged_tlks = {**plain_tlks, **tlks} if tlks else plain_tlks
     class_keys = unwrap_class_keys(records_by_type.get("synckey", []), merged_tlks)
     return decrypt_items(records_by_type.get("item", []), class_keys)
+
+
+def build_inet_password_plist(*, domain: str, username: str, password: str,
+                              label: str | None = None, protocol: str = "htps",
+                              port: int = 0, path: str = "", comment: str = "",
+                              cdat: datetime | None = None,
+                              mdat: datetime | None = None) -> dict:
+    """Build a Keychain `inet` web-form password dictionary matching Apple `com.apple.cfnetwork`
+    items in the Passwords CKKS zone."""
+    srvr = domain.strip()
+    if "://" in srvr:
+        scheme, rest = srvr.split("://", 1)
+        if scheme.lower() == "http":
+            protocol = "http"
+        elif scheme.lower() == "https":
+            protocol = "htps"
+        srvr = rest.split("/", 1)[0]
+    if not srvr:
+        raise ValueError("domain/server cannot be empty")
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    c_dt = (cdat or now).replace(tzinfo=None)
+    m_dt = (mdat or now).replace(tzinfo=None)
+    default_label = f"{srvr} ({username})" if username else srvr
+    return {
+        "acct": username,
+        "agrp": "com.apple.cfnetwork",
+        "atyp": "form",
+        "cdat": c_dt,
+        "class": "inet",
+        "desc": "Web form password",
+        "icmt": comment,
+        "labl": label or default_label,
+        "mdat": m_dt,
+        "musr": b"",
+        "path": path,
+        "pdmn": "ak",
+        "port": int(port),
+        "ptcl": protocol,
+        "sdmn": "",
+        "srvr": srvr,
+        "tomb": 0,
+        "v_Data": password.encode("utf-8"),
+    }
+
+
+def encrypt_item_record(uuid: str, item_dict: dict, *, parent_key_id: str,
+                        parent_class_key64: bytes, encver: int = 2, gen: int = 0,
+                        uploadver: str = "macOS 22.3.0 (22D68)",
+                        existing_fields: dict | None = None,
+                        item_key64: bytes | None = None,
+                        iv: bytes | None = None) -> dict:
+    """Encrypt a keychain item dictionary into CKKS `item` CloudKit record fields (encver 2).
+
+    Mirrors Apple's `CKKSItemEncrypter +encryptCKKSItem:`:
+      1. Generates a fresh 64-byte AES-256-SIV per-item key and wraps it under `parent_class_key64`.
+      2. Serializes `item_dict` as binary plist (`bplist00`), applies ISO-7816-4 20-byte block
+         padding (with an extra block when `len(v_Data) < 20`).
+      3. Authenticates with `authenticated_data_v2` (including any non-excluded existing fields
+         when updating an existing record) and AES-256-SIV encrypts under the item key.
+    """
+    if len(parent_class_key64) != 64:
+        raise kc.KeychainCryptoError(
+            f"parent class key must be 64 bytes (got {len(parent_class_key64)})")
+    if item_dict.get("tomb"):
+        raise ValueError("CKKS item records must not be uploaded as tombstones (use RecordDelete)")
+
+    key = os.urandom(64) if item_key64 is None else item_key64
+    if len(key) != 64:
+        raise kc.KeychainCryptoError(f"item key must be 64 bytes (got {len(key)})")
+
+    wrapped_raw = kc.siv_wrap(parent_class_key64, key)
+    wrapped_b64 = base64.b64encode(wrapped_raw).decode("ascii")
+
+    clean_dict = {k: v for k, v in item_dict.items() if not str(k).startswith("_ck_")}
+    plist_bytes = plistlib.dumps(clean_dict, fmt=plistlib.FMT_BINARY)
+    v_data = clean_dict.get("v_Data", b"")
+    extra_block = isinstance(v_data, (bytes, bytearray)) and len(v_data) < kc.CKKS_PADDING_BLOCK_SIZE
+
+    aad = authenticated_data_v2(
+        uuid, existing_fields or {}, encver=encver, gen=gen, parent_key_id=parent_key_id)
+    enc_data = kc.encrypt_item(key, plist_bytes, aad, extra_block=extra_block, iv=iv)
+
+    return {
+        "data": enc_data,
+        "encver": int(encver),
+        "gen": int(gen),
+        "parentkeyref": ckks.CKReference(parent_key_id),
+        "uploadver": uploadver,
+        "wrappedkey": wrapped_b64,
+    }

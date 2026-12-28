@@ -4,11 +4,16 @@ key unwrap. See RESEARCH.md "keychain/crypto.py"."""
 from __future__ import annotations
 
 import hashlib
+import os
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, AESSIV
 
 from ..errors import AppleError
+
+
+CKKS_PADDING_BLOCK_SIZE = 20
+CKKS_PADDING_MARK_BYTE = 0x80
 
 
 class KeychainCryptoError(AppleError):
@@ -49,13 +54,28 @@ def siv_unwrap(key64: bytes, wrapped: bytes, associated_data=None) -> bytes:
     return AESSIV(key64).decrypt(wrapped, list(associated_data or []))
 
 
+def siv_wrap(key64: bytes, plaintext: bytes, associated_data=None) -> bytes:
+    return AESSIV(key64).encrypt(plaintext, list(associated_data or []))
+
+
+def pad_iso7816(data: bytes, block_size: int = CKKS_PADDING_BLOCK_SIZE,
+                extra_block: bool = False) -> bytes:
+    """ISO-7816-4 padding matching Apple's CKKSItemEncrypter +padData:blockSize:additionalBlock:."""
+    if block_size <= 0:
+        block_size = 1
+    pad_len = block_size - (len(data) % block_size)
+    if extra_block:
+        pad_len += block_size
+    return data + bytes([CKKS_PADDING_MARK_BYTE]) + (b"\x00" * (pad_len - 1))
+
+
 def _strip_iso7816_padding(data: bytes) -> bytes:
     ptr = len(data)
     while ptr > 0:
         ptr -= 1
         if data[ptr] == 0x00:
             continue
-        if data[ptr] == 0x80:
+        if data[ptr] == CKKS_PADDING_MARK_BYTE:
             return data[:ptr]
         raise KeychainCryptoError("bad ISO-7816-4 padding")
     return data
@@ -68,3 +88,15 @@ def decrypt_item(item_key64: bytes, data: bytes, aad_values=None) -> bytes:
     headers = [iv] + list(aad_values or [])
     plaintext = siv_unwrap(item_key64, data[16:], headers)
     return _strip_iso7816_padding(plaintext)
+
+
+def encrypt_item(item_key64: bytes, plaintext: bytes, aad_values=None, *,
+                 extra_block: bool = False, iv: bytes | None = None) -> bytes:
+    """Encrypt an `item` record's plaintext plist -> randomIV(16) || SIV(tag||ciphertext)."""
+    if iv is None:
+        iv = os.urandom(16)
+    if len(iv) != 16:
+        raise KeychainCryptoError("item IV must be 16 bytes")
+    padded = pad_iso7816(plaintext, block_size=CKKS_PADDING_BLOCK_SIZE, extra_block=extra_block)
+    headers = [iv] + list(aad_values or [])
+    return iv + siv_wrap(item_key64, padded, headers)

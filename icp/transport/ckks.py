@@ -16,6 +16,13 @@ class CKDate:
     time: float   # seconds (UNIX)
 
 
+@dataclasses.dataclass(frozen=True)
+class CKReference:
+    """A CloudKit Record.Reference value (e.g. `parentkeyref`)."""
+    record_name: str
+    ref_type: int = 3  # VALIDATING (CKReferenceActionValidate)
+
+
 # Keychain CKKS zones (private DB). "Passwords" + "Manatee" hold web credentials.
 KEYCHAIN_ZONES = (
     "Passwords", "Manatee", "Engram", "SecureObjectSync", "ProtectedCloudStorage",
@@ -23,11 +30,26 @@ KEYCHAIN_ZONES = (
     "LimitedPeersAllowed", "SE-PTC", "Photos",
 )
 
+ID_TYPE_RECORD = 1
 ID_TYPE_RECORD_ZONE = 6
 ID_TYPE_USER = 7
 
+FIELD_TYPE_BYTES = 1
+FIELD_TYPE_DATE = 2
+FIELD_TYPE_STRING = 3
+FIELD_TYPE_REFERENCE = 5
+FIELD_TYPE_INT64 = 7
+
+OP_TYPE_RECORD_SAVE = 210
+FIELD_RECORD_SAVE = 210
 OP_TYPE_RECORD_RETRIEVE_CHANGES = 213
 FIELD_RETRIEVE_CHANGES = 213
+OP_TYPE_RECORD_DELETE = 214
+FIELD_RECORD_DELETE = 214
+
+SAVE_SEMANTICS_IF_UNCHANGED = 1
+SAVE_SEMANTICS_IF_NOT_EXISTS = 2
+SAVE_SEMANTICS_OVERRIDE = 3
 
 
 def _identifier(name: str, type_: int) -> bytes:
@@ -85,6 +107,7 @@ class CloudKitRecord:
     record_name: str        # identifier value name (usually a UUID)
     type: str               # "item" / "synckey" / "tlkshare" / "currentitem" / ...
     fields: dict            # {field_name: python value}
+    etag: str | None = None
 
     def get_bytes(self, name: str) -> bytes | None:
         v = self.fields.get(name)
@@ -123,6 +146,7 @@ def _parse_value(raw: bytes):
 
 def parse_record(raw: bytes) -> CloudKitRecord:
     f = decode_fields(raw)
+    etag = first_str(f, 1)
     rec_id = first(f, 2)
     name = ""
     if rec_id is not None:
@@ -139,7 +163,82 @@ def parse_record(raw: bytes) -> CloudKitRecord:
         val = first(ff, 2)
         if fname is not None and val is not None:
             fields[fname] = _parse_value(val)
-    return CloudKitRecord(record_name=name, type=rtype or "", fields=fields)
+    return CloudKitRecord(record_name=name, type=rtype or "", fields=fields, etag=etag)
+
+
+def record_identifier(record_name: str, zone_identifier: bytes) -> bytes:
+    """RecordIdentifier{ value(1)=Identifier{name, type=1}, zoneIdentifier(2)=zone }."""
+    return (Writer()
+            .message(1, _identifier(record_name, ID_TYPE_RECORD))
+            .message(2, zone_identifier)
+            .finish())
+
+
+def encode_record_field(name: str, value, *, zone_identifier: bytes | None = None) -> bytes:
+    """Encode a Record.Field{ identifier(1)={name(1)}, value(2)={type(1), ...} }."""
+    ident = Writer().string(1, name).finish()
+    val = Writer()
+    if isinstance(value, CKReference):
+        if zone_identifier is None:
+            raise ValueError("zone_identifier is required to encode CKReference")
+        ref = (Writer()
+               .uint64(1, value.ref_type)
+               .message(2, record_identifier(value.record_name, zone_identifier))
+               .finish())
+        val.uint64(1, FIELD_TYPE_REFERENCE).message(9, ref)
+    elif isinstance(value, (bytes, bytearray)):
+        val.uint64(1, FIELD_TYPE_BYTES).bytes(2, bytes(value))
+    elif isinstance(value, str):
+        val.uint64(1, FIELD_TYPE_STRING).string(7, value)
+    elif isinstance(value, bool):
+        val.uint64(1, FIELD_TYPE_INT64).uint64(4, 1 if value else 0)
+    elif isinstance(value, int):
+        val.uint64(1, FIELD_TYPE_INT64).uint64(4, value)
+    else:
+        raise TypeError(f"unsupported CloudKit field value type {type(value).__name__} for {name!r}")
+    return Writer().message(1, ident).message(2, val).finish()
+
+
+def encode_record(record_name: str, record_type: str, zone_identifier: bytes, fields: dict, *,
+                  etag: str | None = None) -> bytes:
+    """Encode a CloudKit Record protobuf for RecordSaveRequest."""
+    w = Writer()
+    if etag:
+        w.string(1, etag)
+    w.message(2, record_identifier(record_name, zone_identifier))
+    w.message(3, Writer().string(1, record_type).finish())
+    for fname in sorted(fields):
+        val = fields[fname]
+        if val is None:
+            continue
+        w.message(7, encode_record_field(fname, val, zone_identifier=zone_identifier))
+    return w.finish()
+
+
+def build_record_save_request(record_bytes: bytes, *, merge: bool = True,
+                              save_semantics: int = SAVE_SEMANTICS_IF_UNCHANGED) -> bytes:
+    """RecordSaveRequest{ record(1), merge(2), saveSemantics(6) }."""
+    return (Writer()
+            .message(1, record_bytes)
+            .bool(2, merge)
+            .uint64(6, save_semantics)
+            .finish())
+
+
+def parse_record_save_response(raw: bytes) -> dict:
+    """RecordSaveResponse{ etag(1)?, serverFields(4)? } -> {etag, record}."""
+    f = decode_fields(raw)
+    etag = first_str(f, 1)
+    server_fields = first(f, 4)
+    rec = parse_record(server_fields) if server_fields is not None else None
+    if not etag and rec is not None:
+        etag = rec.etag
+    return {"etag": etag, "record": rec}
+
+
+def build_record_delete_request(record_name: str, zone_identifier: bytes) -> bytes:
+    """RecordDeleteRequest{ record(1)=RecordIdentifier }."""
+    return Writer().message(1, record_identifier(record_name, zone_identifier)).finish()
 
 
 def parse_retrieve_changes_response(raw: bytes) -> dict:

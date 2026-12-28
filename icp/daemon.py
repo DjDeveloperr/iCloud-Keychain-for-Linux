@@ -47,7 +47,14 @@ from .octagon import client as octagon
 from .octagon.client import OctagonError
 from .transport.cloudkit import CloudKitError
 from .vault.host import Credential, CredentialStore, _is_credential, is_wifi_password
-from .vault.store import load_vault
+from .vault.passkeys import (
+    PasskeyStore,
+    b64url_decode,
+    load_passkeys,
+    normalize_rp_id,
+    save_passkeys,
+)
+from .vault.store import load_vault, save_vault
 
 logger = logging.getLogger("icp.daemon")
 
@@ -139,6 +146,8 @@ def _credential_wire(cred: Credential) -> dict:
         "mdat": float(cred.mdat or 0.0),
         "last_used": float(cred.last_used or 0.0),
         "group": cred.group or "",
+        "record_uuid": cred.record_uuid or "",
+        "etag": cred.etag or "",
         "verification_code": totp_info.get("code", ""),
         "totp_expires": int(totp_info.get("expires", 0)) if totp_info else 0,
         "totp_period": int(totp_info.get("period", 0)) if totp_info else 0,
@@ -168,6 +177,8 @@ def _passkey_wire(pk: dict) -> dict:
         "display_name": str(pk.get("displayName") or ""),
         "mdat": float(pk.get("mdat") or 0.0),
         "group": str(pk.get("group") or ""),
+        "record_uuid": str(pk.get("recordUuid") or ""),
+        "etag": str(pk.get("etag") or ""),
     }
 
 
@@ -385,6 +396,7 @@ class KeychainDaemonState:
         auth_verifier: Callable[[str], tuple[bool, str, str]] | None = None,
         auth_grace_seconds: float = DEFAULT_AUTH_GRACE_SECONDS,
         sync_runner: Callable[[bool], tuple[bool, str]] | None = None,
+        write_client_factory: Callable[[], octagon.OctagonClient] | None = None,
         clock: Callable[[], float] | None = None,
     ):
         self._lock = threading.RLock()
@@ -401,6 +413,7 @@ class KeychainDaemonState:
         self._auth_verifier = auth_verifier or _default_auth_verifier
         self._auth_grace_seconds = float(auth_grace_seconds)
         self._custom_sync_runner = sync_runner
+        self._write_client_factory = write_client_factory
 
         self._store: CredentialStore | None = None
         self._vault_sig: tuple[int, int] | None = None
@@ -852,6 +865,333 @@ class KeychainDaemonState:
         return self.sync_now(background=False)
 
     # ------------------------------------------------------------------
+    # Guarded CloudKit Keychain write operations (passwords & passkeys)
+    # ------------------------------------------------------------------
+
+    def _run_with_write_client(self, fn: Callable[[octagon.OctagonClient], dict]) -> dict:
+        if not self._sync_lock.acquire(timeout=30.0):
+            return {"ok": False, "error": "another iCloud Keychain operation is in progress"}
+        lock_fh = None
+        try:
+            if self._write_client_factory is not None:
+                client = self._write_client_factory()
+                return fn(client)
+
+            lock_fh = open(paths.sync_lock_file(), "w")
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return {"ok": False, "error": "another iCloud sync is already running"}
+
+            s = session.load()
+            if not s:
+                return {"ok": False, "error": "not signed in to iCloud"}
+            if not octagon.is_joined(s):
+                return {"ok": False, "error": "not joined to iCloud Keychain"}
+
+            device = Device.load_or_create()
+            anisette = Anisette(self._effective_anisette_url())
+            try:
+                _refresh_webservices_record(s, device, anisette)
+                session.save(s)
+            except icloud.ICloudAuthExpired:
+                return {"ok": False, "error": "iCloud session expired — please sign in again"}
+            except (icloud.ICloudError, AnisetteError, GSAError) as e:
+                return {"ok": False, "error": f"iCloud authentication refresh failed: {e}"}
+
+            client = octagon.OctagonClient(s, device, anisette)
+            session.save(s)
+            res = fn(client)
+            session.save(s)
+            return res
+        except (OctagonError, CloudKitError, SessionError, ValueError) as e:
+            return {"ok": False, "error": str(e)}
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
+                finally:
+                    lock_fh.close()
+            self._sync_lock.release()
+
+    def handle_create_password(self, req: dict) -> dict:
+        domain = req.get("domain")
+        username = req.get("username", "")
+        password = req.get("password")
+        title = req.get("title")
+        comment = req.get("comment", "")
+
+        if not isinstance(domain, str) or not domain.strip():
+            return {"ok": False, "error": "missing or invalid domain"}
+        if not isinstance(username, str):
+            return {"ok": False, "error": "invalid username"}
+        if not isinstance(password, str) or not password:
+            return {"ok": False, "error": "missing password"}
+        if title is not None and not isinstance(title, str):
+            return {"ok": False, "error": "invalid title"}
+        if not isinstance(comment, str):
+            return {"ok": False, "error": "invalid comment"}
+
+        auth_err = self._ensure_authorized(f"Save password for {domain.strip()} to iCloud Keychain")
+        if auth_err is not None:
+            return auth_err
+
+        clean_title = title.strip() if isinstance(title, str) and title.strip() else None
+
+        def _do_create(client: octagon.OctagonClient) -> dict:
+            res = client.create_password_item(
+                domain=domain.strip(),
+                username=username,
+                password=password,
+                label=clean_title,
+                comment=comment,
+            )
+            new_cred = Credential(
+                domain=str(res.get("domain") or domain.strip()),
+                username=username,
+                password=password,
+                title=str(res.get("title") or clean_title or res.get("domain") or domain.strip()),
+                mdat=float(res.get("mdat") or time.time()),
+                notes="",
+                last_used=0.0,
+                totp="",
+                group="",
+                record_uuid=str(res["uuid"]),
+                etag=str(res.get("etag") or ""),
+            )
+            with self._lock:
+                self._touch_access_locked()
+                store = self._refresh_vault_locked()
+                updated_creds = [c for c in store.all() if c.record_uuid != new_cred.record_uuid]
+                updated_creds.append(new_cred)
+                new_store = CredentialStore(updated_creds)
+                save_vault(new_store)
+                self._refresh_vault_locked(force=True)
+                self._last_sync_ts = int(time.time())
+                self._last_error = ""
+            return {
+                "ok": True,
+                "uuid": new_cred.record_uuid,
+                "etag": new_cred.etag,
+                "credential": _credential_wire(new_cred),
+            }
+
+        return self._run_with_write_client(_do_create)
+
+    def handle_update_password(self, req: dict) -> dict:
+        item_uuid = req.get("uuid")
+        expected_etag = req.get("expected_etag")
+        if not isinstance(item_uuid, str) or not item_uuid.strip():
+            return {"ok": False, "error": "missing uuid"}
+        if not isinstance(expected_etag, str) or not expected_etag.strip():
+            return {"ok": False, "error": "missing expected_etag"}
+
+        domain = req.get("domain")
+        username = req.get("username")
+        password = req.get("password")
+        title = req.get("title")
+        comment = req.get("comment")
+
+        if domain is not None and (not isinstance(domain, str) or not domain.strip()):
+            return {"ok": False, "error": "invalid domain"}
+        if username is not None and not isinstance(username, str):
+            return {"ok": False, "error": "invalid username"}
+        if password is not None and not isinstance(password, str):
+            return {"ok": False, "error": "invalid password"}
+        if title is not None and not isinstance(title, str):
+            return {"ok": False, "error": "invalid title"}
+        if comment is not None and not isinstance(comment, str):
+            return {"ok": False, "error": "invalid comment"}
+        if all(v is None for v in (domain, username, password, title, comment)):
+            return {"ok": False, "error": "no fields to update"}
+
+        with self._lock:
+            store = self._refresh_vault_locked()
+            existing = next((c for c in store.all() if c.record_uuid == item_uuid.strip()), None)
+            if existing is not None and existing.group:
+                return {"ok": False, "error": "shared group passwords cannot be edited here"}
+
+        auth_err = self._ensure_authorized("Update password in iCloud Keychain")
+        if auth_err is not None:
+            return auth_err
+
+        uid = item_uuid.strip()
+        etag = expected_etag.strip()
+
+        def _do_update(client: octagon.OctagonClient) -> dict:
+            res = client.update_password_item(
+                uid,
+                expected_etag=etag,
+                domain=domain.strip() if isinstance(domain, str) else None,
+                username=username,
+                password=password,
+                label=title.strip() if isinstance(title, str) and title.strip() else None,
+                comment=comment,
+            )
+            new_etag = str(res.get("etag") or "")
+            new_mdat = float(res.get("mdat") or time.time())
+            with self._lock:
+                self._touch_access_locked()
+                store = self._refresh_vault_locked()
+                updated_creds: list[Credential] = []
+                updated_item: Credential | None = None
+                for c in store.all():
+                    if c.record_uuid == uid:
+                        updated_item = dataclasses.replace(
+                            c,
+                            domain=str(res.get("domain") or (domain.strip() if isinstance(domain, str) else c.domain)),
+                            username=username if username is not None else c.username,
+                            password=password if password is not None else c.password,
+                            title=str(res.get("title") or (title.strip() if isinstance(title, str) and title.strip() else c.title)),
+                            mdat=new_mdat,
+                            etag=new_etag,
+                        )
+                        updated_creds.append(updated_item)
+                    else:
+                        updated_creds.append(c)
+                if updated_item is None:
+                    updated_item = Credential(
+                        domain=str(res.get("domain") or (domain.strip() if isinstance(domain, str) else "")),
+                        username=str(res.get("username") or (username or "")),
+                        password=password or "",
+                        title=str(res.get("title") or (title or "")),
+                        mdat=new_mdat,
+                        record_uuid=uid,
+                        etag=new_etag,
+                    )
+                    updated_creds.append(updated_item)
+                save_vault(CredentialStore(updated_creds))
+                self._refresh_vault_locked(force=True)
+                self._last_sync_ts = int(time.time())
+                self._last_error = ""
+            return {
+                "ok": True,
+                "uuid": uid,
+                "etag": new_etag,
+                "credential": _credential_wire(updated_item),
+            }
+
+        return self._run_with_write_client(_do_update)
+
+    def handle_delete_password(self, req: dict) -> dict:
+        item_uuid = req.get("uuid")
+        expected_domain = req.get("expected_domain")
+        if not isinstance(item_uuid, str) or not item_uuid.strip():
+            return {"ok": False, "error": "missing uuid"}
+        if not isinstance(expected_domain, str) or not expected_domain.strip():
+            return {"ok": False, "error": "missing expected_domain"}
+
+        uid = item_uuid.strip()
+        exp_dom = expected_domain.strip()
+
+        with self._lock:
+            store = self._refresh_vault_locked()
+            existing = next((c for c in store.all() if c.record_uuid == uid), None)
+            if existing is not None and existing.group:
+                return {"ok": False, "error": "shared group passwords cannot be deleted here"}
+
+        auth_err = self._ensure_authorized(f"Delete password for {exp_dom} from iCloud Keychain")
+        if auth_err is not None:
+            return auth_err
+
+        def _do_delete(client: octagon.OctagonClient) -> dict:
+            client.delete_password_item(uid, expected_domain=exp_dom)
+            with self._lock:
+                self._touch_access_locked()
+                store = self._refresh_vault_locked()
+                remaining = [c for c in store.all() if c.record_uuid != uid]
+                save_vault(CredentialStore(remaining))
+                self._refresh_vault_locked(force=True)
+                self._last_sync_ts = int(time.time())
+                self._last_error = ""
+            return {"ok": True, "uuid": uid}
+
+        return self._run_with_write_client(_do_delete)
+
+    def handle_create_passkey(self, req: dict) -> dict:
+        rp_id = req.get("rp_id")
+        user_handle_b64 = req.get("user_handle")
+        user_name = req.get("user_name", "")
+        display_name = req.get("display_name")
+
+        if not isinstance(rp_id, str) or not normalize_rp_id(rp_id):
+            return {"ok": False, "error": "missing or invalid rp_id"}
+        if not isinstance(user_handle_b64, str) or not user_handle_b64.strip():
+            return {"ok": False, "error": "missing user_handle"}
+        if not isinstance(user_name, str):
+            return {"ok": False, "error": "invalid user_name"}
+        if display_name is not None and not isinstance(display_name, str):
+            return {"ok": False, "error": "invalid display_name"}
+
+        try:
+            user_handle = b64url_decode(user_handle_b64)
+        except ValueError as e:
+            return {"ok": False, "error": f"invalid user_handle: {e}"}
+        if not (1 <= len(user_handle) <= 64):
+            return {"ok": False, "error": "user_handle must be 1..64 bytes"}
+
+        norm_rp = normalize_rp_id(rp_id)
+        auth_err = self._ensure_authorized(f"Create passkey for {norm_rp} in iCloud Keychain")
+        if auth_err is not None:
+            return auth_err
+
+        def _do_create_pk(client: octagon.OctagonClient) -> dict:
+            res = client.create_passkey_item(
+                rp_id=norm_rp,
+                user_handle=user_handle,
+                user_name=user_name,
+                display_name=display_name if display_name is not None else user_name,
+            )
+            pk = res["passkey"]
+            with self._lock:
+                self._touch_access_locked()
+                existing_store = load_passkeys(strict=False)
+                updated = [p for p in existing_store.all() if p.record_uuid != pk.record_uuid]
+                updated.append(pk)
+                save_passkeys(PasskeyStore(updated))
+                self._refresh_passkeys_locked(force=True)
+                self._last_sync_ts = int(time.time())
+                self._last_error = ""
+            return {
+                "ok": True,
+                "uuid": pk.record_uuid,
+                "etag": pk.etag,
+                "passkey": _passkey_wire(pk.storage_dict()),
+                "registration": res["registration"],
+            }
+
+        return self._run_with_write_client(_do_create_pk)
+
+    def handle_delete_passkey(self, req: dict) -> dict:
+        item_uuid = req.get("uuid")
+        expected_rp_id = req.get("expected_rp_id")
+        if not isinstance(item_uuid, str) or not item_uuid.strip():
+            return {"ok": False, "error": "missing uuid"}
+        if not isinstance(expected_rp_id, str) or not normalize_rp_id(expected_rp_id):
+            return {"ok": False, "error": "missing expected_rp_id"}
+
+        uid = item_uuid.strip()
+        exp_rp = normalize_rp_id(expected_rp_id)
+
+        auth_err = self._ensure_authorized(f"Delete passkey for {exp_rp} from iCloud Keychain")
+        if auth_err is not None:
+            return auth_err
+
+        def _do_delete_pk(client: octagon.OctagonClient) -> dict:
+            client.delete_passkey_item(uid, expected_rp_id=exp_rp)
+            with self._lock:
+                self._touch_access_locked()
+                existing_store = load_passkeys(strict=False)
+                remaining = [p for p in existing_store.all() if p.record_uuid != uid]
+                save_passkeys(PasskeyStore(remaining))
+                self._refresh_passkeys_locked(force=True)
+                self._last_sync_ts = int(time.time())
+                self._last_error = ""
+            return {"ok": True, "uuid": uid}
+
+        return self._run_with_write_client(_do_delete_pk)
+
+    # ------------------------------------------------------------------
     # In-app login / 2FA / escrow passcode state machine + logout
     # ------------------------------------------------------------------
 
@@ -1192,6 +1532,16 @@ class KeychainDaemonState:
             return self.handle_lock_now()
         if op == "sync_now":
             return self.handle_sync_now(request)
+        if op == "create_password":
+            return self.handle_create_password(request)
+        if op == "update_password":
+            return self.handle_update_password(request)
+        if op == "delete_password":
+            return self.handle_delete_password(request)
+        if op == "create_passkey":
+            return self.handle_create_passkey(request)
+        if op == "delete_passkey":
+            return self.handle_delete_passkey(request)
         if op == "set_config":
             return self.handle_set_config(request)
         if op == "auth_check":
