@@ -55,13 +55,25 @@ def daemon_config_file() -> Path:
 
 
 def daemon_socket_path() -> Path:
-    override = (os.environ.get("ICP_ORION_SOCKET") or "").strip()
+    override = (
+        os.environ.get("ICP_KEYCHAIN_SOCKET")
+        or os.environ.get("ICP_ORION_SOCKET")
+        or ""
+    ).strip()
     if override:
         return Path(override)
     runtime_dir = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
     if runtime_dir and os.path.isdir(runtime_dir):
         return Path(runtime_dir) / "icp-orion.sock"
     return Path(f"/tmp/icp-orion-{os.getuid()}.sock")
+
+
+def daemon_socket_alias_path() -> Path:
+    """Generic keychain socket alias pointing at the active daemon socket."""
+    runtime_dir = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if runtime_dir and os.path.isdir(runtime_dir):
+        return Path(runtime_dir) / "icp-keychain.sock"
+    return Path(f"/tmp/icp-keychain-{os.getuid()}.sock")
 
 
 def sync_lock_file() -> Path:

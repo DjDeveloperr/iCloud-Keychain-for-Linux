@@ -127,7 +127,7 @@ def _load_encrypted_passkeys() -> list[dict]:
 
 
 def _credential_wire(cred: Credential) -> dict:
-    """Serialize a credential for Orion with live TOTP code (never transmitting raw TOTP secret)."""
+    """Serialize a credential with live TOTP code (never transmitting raw TOTP secret)."""
     totp_info = totp_codes.generate(cred.totp) if cred.totp else {}
     return {
         "url": _normalize_url(cred.domain),
@@ -135,10 +135,39 @@ def _credential_wire(cred: Credential) -> dict:
         "username": cred.username or "",
         "password": cred.password or "",
         "title": cred.title or "",
+        "notes": cred.notes or "",
+        "mdat": float(cred.mdat or 0.0),
+        "last_used": float(cred.last_used or 0.0),
+        "group": cred.group or "",
         "verification_code": totp_info.get("code", ""),
         "totp_expires": int(totp_info.get("expires", 0)) if totp_info else 0,
         "totp_period": int(totp_info.get("period", 0)) if totp_info else 0,
         "has_totp": bool(cred.totp),
+    }
+
+
+def _wifi_wire(cred: Credential) -> dict:
+    """Serialize a Wi-Fi password entry."""
+    ssid = (cred.username or cred.title or "").strip()
+    return {
+        "ssid": ssid,
+        "title": (cred.title or ssid).strip(),
+        "password": cred.password or "",
+        "notes": cred.notes or "",
+        "mdat": float(cred.mdat or 0.0),
+        "group": cred.group or "",
+    }
+
+
+def _passkey_wire(pk: dict) -> dict:
+    """Serialize passkey metadata only — never transmits private key material."""
+    return {
+        "credential_id": str(pk.get("credentialId") or ""),
+        "rp_id": str(pk.get("rpId") or ""),
+        "user_name": str(pk.get("userName") or ""),
+        "display_name": str(pk.get("displayName") or ""),
+        "mdat": float(pk.get("mdat") or 0.0),
+        "group": str(pk.get("group") or ""),
     }
 
 
@@ -383,6 +412,7 @@ class KeychainDaemonState:
         self._password_count = 0
         self._totp_count = 0
         self._passkey_count = 0
+        self._wifi_count = 0
 
         self._syncing = False
         self._last_sync_ts: int | None = self._initial_last_sync_ts()
@@ -426,10 +456,19 @@ class KeychainDaemonState:
             and _normalize_url(c.domain)
         ]
 
+    def _wifi_credentials(self, store: CredentialStore) -> list[Credential]:
+        return [
+            c
+            for c in store.all()
+            if is_wifi_password(c.domain) and (c.username or c.title)
+        ]
+
     def _update_counts_locked(self, store: CredentialStore) -> None:
         web = self._web_credentials(store)
+        wifi = self._wifi_credentials(store)
         self._password_count = len(web)
         self._totp_count = sum(1 for c in web if bool(c.totp))
+        self._wifi_count = len(wifi)
 
     def _refresh_vault_locked(self, *, force: bool = False) -> CredentialStore:
         sig = _stat_sig(paths.vault_file())
@@ -438,6 +477,7 @@ class KeychainDaemonState:
             self._vault_sig = None
             self._password_count = 0
             self._totp_count = 0
+            self._wifi_count = 0
             self._locked_in_memory = False
             return self._store
         if not force and self._store is not None and not self._locked_in_memory and sig == self._vault_sig:
@@ -546,6 +586,8 @@ class KeychainDaemonState:
                 "password_count": self._password_count,
                 "totp_count": self._totp_count,
                 "passkey_count": self._passkey_count,
+                "wifi_count": self._wifi_count,
+                "locked": self._locked_in_memory,
                 "require_auth": self._config.require_auth,
                 "auto_sync_minutes": self._config.auto_sync_minutes,
                 "idle_lock_minutes": self._config.idle_lock_minutes,
@@ -618,6 +660,61 @@ class KeychainDaemonState:
             store = self._refresh_vault_locked()
             creds = [_credential_wire(c) for c in self._web_credentials(store)]
             return {"ok": True, "credentials": creds}
+
+    def handle_list_vault(self) -> dict:
+        """Return full read-only vault view (passwords, live 2FA codes, Wi-Fi, passkey metadata)."""
+        auth_err = self._ensure_authorized("Unlock iCloud Passwords")
+        if auth_err is not None:
+            return auth_err
+        with self._lock:
+            self._touch_access_locked()
+            store = self._refresh_vault_locked()
+            pks = self._refresh_passkeys_locked()
+            creds = [_credential_wire(c) for c in self._web_credentials(store)]
+            wifi = [_wifi_wire(c) for c in self._wifi_credentials(store)]
+            passkeys = [_passkey_wire(p) for p in pks]
+            return {
+                "ok": True,
+                "credentials": creds,
+                "wifi": wifi,
+                "passkeys": passkeys,
+                "password_count": self._password_count,
+                "totp_count": self._totp_count,
+                "passkey_count": self._passkey_count,
+                "wifi_count": self._wifi_count,
+            }
+
+    def handle_totp_codes(self) -> dict:
+        """Return freshly generated TOTP codes without raw secrets or passwords."""
+        auth_err = self._ensure_authorized("View iCloud verification codes")
+        if auth_err is not None:
+            return auth_err
+        with self._lock:
+            self._touch_access_locked()
+            store = self._refresh_vault_locked()
+            codes = []
+            for c in self._web_credentials(store):
+                if not c.totp:
+                    continue
+                info = totp_codes.generate(c.totp)
+                if not info:
+                    continue
+                codes.append({
+                    "url": _normalize_url(c.domain),
+                    "domain": c.domain,
+                    "username": c.username or "",
+                    "title": c.title or "",
+                    "group": c.group or "",
+                    "verification_code": info.get("code", ""),
+                    "totp_expires": int(info.get("expires", 0)),
+                    "totp_period": int(info.get("period", 30)),
+                })
+            return {"ok": True, "codes": codes}
+
+    def handle_lock_now(self) -> dict:
+        """Immediately clear decrypted secrets from daemon memory."""
+        self.lock_memory()
+        return self.get_status()
 
     def handle_set_config(self, req: dict) -> dict:
         with self._lock:
@@ -1063,6 +1160,7 @@ class KeychainDaemonState:
             self._password_count = 0
             self._totp_count = 0
             self._passkey_count = 0
+            self._wifi_count = 0
             self._locked_in_memory = False
             self._last_sync_ts = None
             self._last_error = ""
@@ -1086,6 +1184,12 @@ class KeychainDaemonState:
             return self.handle_query(request.get("authority", ""))
         if op == "list_all":
             return self.handle_list_all()
+        if op == "list_vault":
+            return self.handle_list_vault()
+        if op == "totp_codes":
+            return self.handle_totp_codes()
+        if op == "lock_now":
+            return self.handle_lock_now()
         if op == "sync_now":
             return self.handle_sync_now(request)
         if op == "set_config":
@@ -1221,12 +1325,13 @@ class OrionDaemonServer(socketserver.ThreadingUnixStreamServer):
         peer_cred_fn: Callable[[socket.socket], tuple[int, int, int]] | None = None,
     ):
         self.socket_path = Path(socket_path)
+        self.alias_path: Path | None = None
         self.state = state
         self.expected_uid = os.getuid() if expected_uid is None else expected_uid
         self.peer_cred_fn = peer_cred_fn or get_peer_cred
 
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.socket_path.exists():
+        if self.socket_path.exists() or self.socket_path.is_symlink():
             self.socket_path.unlink()
 
         old_umask = os.umask(0o177)
@@ -1236,15 +1341,30 @@ class OrionDaemonServer(socketserver.ThreadingUnixStreamServer):
         finally:
             os.umask(old_umask)
 
+        # Expose a clean `icp-keychain.sock` alias alongside the legacy `icp-orion.sock`
+        # path so both Passwords and Cirrus can connect without breaking existing configs.
+        if self.socket_path.name == "icp-orion.sock":
+            alias = self.socket_path.with_name("icp-keychain.sock")
+            try:
+                if alias.exists() or alias.is_symlink():
+                    alias.unlink()
+                alias.symlink_to(self.socket_path.name)
+                self.alias_path = alias
+            except OSError:
+                self.alias_path = None
+
     def server_close(self) -> None:
         try:
             super().server_close()
         finally:
-            try:
-                if self.socket_path.exists():
-                    self.socket_path.unlink()
-            except OSError:
-                pass
+            for p in (self.alias_path, self.socket_path):
+                if p is None:
+                    continue
+                try:
+                    if p.exists() or p.is_symlink():
+                        p.unlink()
+                except OSError:
+                    pass
 
 
 def run_daemon(

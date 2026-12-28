@@ -430,6 +430,78 @@ class TestDaemon(unittest.TestCase):
             self.assertEqual(r3["password_count"], 1)
             fake_octagon.join_via_escrow.assert_called_once()
 
+    def test_list_vault_totp_codes_and_lock_now(self):
+        # Write a vault with web cred (with notes/group/totp) + Wi-Fi password, plus passkeys.enc
+        creds = [
+            Credential(
+                domain="github.com",
+                username="alice",
+                password="s3cret-password",
+                title="GitHub",
+                notes="work account",
+                mdat=1700000000.0,
+                last_used=1700000100.0,
+                totp="otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&period=30",
+                group="Engineering",
+            ),
+            Credential(
+                domain="AirPort",
+                username="HomeWiFi-5G",
+                password="wifi-pass-123",
+                title="HomeWiFi-5G",
+                notes="router",
+                mdat=1700000200.0,
+            ),
+        ]
+        save_vault(CredentialStore(creds))
+        box = nacl.secret.SecretBox(session._master_key(create=True))
+        pk_payload = {
+            "passkeys": [
+                {
+                    "credentialId": "cred123",
+                    "rpId": "apple.com",
+                    "userName": "alice@icloud.com",
+                    "displayName": "Alice",
+                    "privateKeyX963": "SUPER_SECRET_PRIVATE_KEY",
+                    "mdat": 1700000300.0,
+                    "group": "",
+                }
+            ]
+        }
+        paths.passkeys_file().write_bytes(box.encrypt(json.dumps(pk_payload).encode("utf-8")))
+
+        self._start_server()
+        st = _rpc(self.sock_path, {"op": "status"})
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["password_count"], 1)
+        self.assertEqual(st["totp_count"], 1)
+        self.assertEqual(st["wifi_count"], 1)
+        self.assertEqual(st["passkey_count"], 1)
+        self.assertFalse(st["locked"])
+
+        vault = _rpc(self.sock_path, {"op": "list_vault"})
+        self.assertTrue(vault["ok"])
+        self.assertEqual(len(vault["credentials"]), 1)
+        self.assertEqual(vault["credentials"][0]["notes"], "work account")
+        self.assertEqual(vault["credentials"][0]["group"], "Engineering")
+        self.assertNotIn("JBSWY3DPEHPK3PXP", json.dumps(vault))
+        self.assertEqual(len(vault["wifi"]), 1)
+        self.assertEqual(vault["wifi"][0]["ssid"], "HomeWiFi-5G")
+        self.assertEqual(len(vault["passkeys"]), 1)
+        self.assertEqual(vault["passkeys"][0]["rp_id"], "apple.com")
+        self.assertNotIn("SUPER_SECRET_PRIVATE_KEY", json.dumps(vault))
+
+        codes = _rpc(self.sock_path, {"op": "totp_codes"})
+        self.assertTrue(codes["ok"])
+        self.assertEqual(len(codes["codes"]), 1)
+        self.assertEqual(len(codes["codes"][0]["verification_code"]), 6)
+        self.assertNotIn("JBSWY3DPEHPK3PXP", json.dumps(codes))
+        self.assertNotIn("s3cret-password", json.dumps(codes))
+
+        locked = _rpc(self.sock_path, {"op": "lock_now"})
+        self.assertTrue(locked["ok"])
+        self.assertTrue(locked["locked"])
+
 
 if __name__ == "__main__":
     unittest.main()
